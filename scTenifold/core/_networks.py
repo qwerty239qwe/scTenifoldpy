@@ -1,3 +1,6 @@
+import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from warnings import warn
 from typing import List, Optional, Sequence, Union
 
@@ -8,6 +11,7 @@ from scipy import stats
 from scipy.sparse import coo_matrix, issparse
 import scipy.sparse.linalg
 from sklearn.utils.extmath import randomized_svd
+from threadpoolctl import threadpool_limits
 
 from scTenifold.core._rng import RRandom
 from scTenifold.core._utils import cal_fdr, timer
@@ -126,7 +130,28 @@ def _pc_net_eigen_basis(X_std: np.ndarray) -> tuple:
     return Z, d
 
 
-def _pc_net_secular_weights(Z: np.ndarray, d: np.ndarray, n_comp: int) -> np.ndarray:
+@contextmanager
+def _block_map(n_jobs):
+    """Keep the process-wide BLAS limit scoped to the parallel work."""
+    if n_jobs == 1:
+        yield map
+    else:
+        with threadpool_limits(limits=1, user_api="blas"), ThreadPoolExecutor(max_workers=n_jobs) as pool:
+            yield pool.map
+
+
+def _pc_net_secular_weights(Z: np.ndarray, d: np.ndarray, n_comp: int, n_jobs: int = 1) -> np.ndarray:
+    # A one-column block would switch axis-0 sums to contiguous pairwise
+    # reduction. Keep the same strided reduction as the full C-order copy.
+    n_jobs = min(n_jobs, max(1, Z.shape[1] // 2))
+    if n_jobs == 1:
+        return _secular_block(Z, d, n_comp)
+    with _block_map(n_jobs) as apply:
+        blocks = np.array_split(Z, n_jobs, axis=1)
+        return np.concatenate(list(apply(lambda z: _secular_block(z, d, n_comp), blocks)), axis=1)
+
+
+def _secular_block(Z: np.ndarray, d: np.ndarray, n_comp: int) -> np.ndarray:
     """Solve the per-gene eigenproblems through the secular equation.
 
     Column k of the result is ``w = sum_i u_i (u_i' z) / mu_i``, where
@@ -182,10 +207,13 @@ def _pc_net_secular_weights(Z: np.ndarray, d: np.ndarray, n_comp: int) -> np.nda
             d_minus_origin = d[:, None] - origin[None, :]
 
             active = np.arange(n_genes)
+            live = np.ones(n_genes, dtype=bool)
+            offsets = d_minus_origin[:, active]
+            squares = Z2[:, active]
             for _ in range(300):
                 tau_a = tau[active]
-                gaps = d_minus_origin[:, active] - tau_a[None, :]
-                terms = Z2[:, active] / gaps
+                gaps = offsets - tau_a[None, :]
+                terms = squares / gaps
                 slopes = terms / gaps
 
                 sum_above = terms[:i + 1].sum(axis=0)
@@ -230,10 +258,18 @@ def _pc_net_secular_weights(Z: np.ndarray, d: np.ndarray, n_comp: int) -> np.nda
                     (np.abs(tau_new - tau_a) <= 4 * eps * np.abs(tau_new)) | \
                     ((hi - lo) <= 4 * eps * np.maximum(np.abs(lo), np.abs(hi)))
 
-                tau[active] = tau_new
-                active = active[~converged]
-                if len(active) == 0:
+                # Freeze converged roots, but only gather the large arrays
+                # again when more than half their columns can be dropped.
+                tau[active[live]] = tau_new[live]
+                live &= ~converged
+                remaining = np.count_nonzero(live)
+                if not remaining:
                     break
+                if 2 * remaining < active.size:
+                    active = active[live]
+                    offsets = d_minus_origin[:, active]
+                    squares = Z2[:, active]
+                    live = np.ones(remaining, dtype=bool)
 
             # Add this eigenpair's term v / (mu ||v||^2) with v = z / (d - mu)
             mu = origin + tau
@@ -255,6 +291,92 @@ def _pc_net_prior_matrix(prior_network: pd.DataFrame, gene_names: Sequence) -> n
     # Edges listed more than once are counted more than once
     np.add.at(prior, (rows[known], cols[known]), 1)
     return prior
+
+
+def _network_threshold(blocks, maximum, q, apply):
+    """Find the two order statistics for linear interpolation, without binning their values."""
+    bins = 4096
+
+    def histogram(block):
+        positions = block * bins if maximum == 1 else (block / maximum) * bins
+        np.minimum(positions, bins - 1, out=positions)
+        np.copyto(positions, bins, where=np.isnan(positions))
+        labels = positions.astype(np.uint16)
+        return labels, np.bincount(labels.ravel(), minlength=bins + 1)[:bins]
+
+    labels, counts = zip(*apply(histogram, blocks))
+    cumulative = np.cumsum(np.sum(counts, axis=0))
+    index = (int(cumulative[-1]) - 1) * q
+    lower = int(index)
+    upper = min(lower + 1, int(cumulative[-1]) - 1)
+    first, last = cumulative.searchsorted([lower, upper], side="right")
+
+    def candidates(block, ids):
+        return block[ids == first] if first == last else block[(ids == first) | (ids == last)]
+
+    values = np.concatenate(list(apply(candidates, blocks, labels)))
+    offset = int(cumulative[first - 1]) if first else 0
+    ranks = [lower - offset, upper - offset]
+    values.partition(ranks)
+    # Let NumPy perform the same interpolation (including rounding near the upper rank).
+    return np.quantile(values[ranks], index - lower)
+
+
+def _filter_network(network, scale_scores, q, prior_network, gene_names, used, n_jobs):
+    """Scale and filter disjoint row blocks, sharing the absolute weights."""
+    if not scale_scores and not 0 < q < 1:
+        return
+    absolute = np.empty_like(network)
+    blocks = np.array_split(network, n_jobs)
+    magnitudes = np.array_split(absolute, n_jobs)
+
+    def measure(rows, out):
+        np.abs(rows, out=out)
+        return np.fmax.reduce(out, axis=None, initial=0.)
+
+    def scale(rows, out):
+        rows /= maximum
+        out /= maximum
+
+    def filter_rows(rows, out):
+        rows[out < threshold] = 0
+
+    with _block_map(n_jobs) as apply:
+        maximum = max(apply(measure, blocks, magnitudes))
+        if scale_scores and np.isfinite(maximum) and maximum > 0:
+            list(apply(scale, blocks, magnitudes))
+            maximum = 1.
+        if not 0 < q < 1:
+            return
+        if n_jobs == 1 or not 0 < maximum < np.inf or np.asarray(q).dtype != np.float64:
+            threshold = np.nanquantile(absolute, q)
+        else:
+            threshold = _network_threshold(magnitudes, maximum, q, apply)
+        prior_weight = None
+        if prior_network is not None:
+            if gene_names is None:
+                raise ValueError("gene_names are required to use a prior network")
+            # Prior edges keep their weight, times the number of times listed
+            prior_weight = _pc_net_prior_matrix(prior_network, gene_names)[np.ix_(used, used)] * network
+        list(apply(filter_rows, blocks, magnitudes))
+        if prior_weight is not None:
+            restore = prior_weight != 0
+            network[restore] = prior_weight[restore]
+
+
+def _sparse_network(network, indices, n_genes, n_jobs):
+    """Map nonzero entries to the original genes in row-major order."""
+    def entries(rows, genes):
+        i, j = np.nonzero(rows)
+        return rows[i, j], genes[i], indices[j]
+
+    with _block_map(n_jobs) as apply:
+        pieces = list(apply(entries, np.array_split(network, n_jobs), np.array_split(indices, n_jobs)))
+    values, row, col = pieces[0] if n_jobs == 1 else map(np.concatenate, zip(*pieces))
+    result = coo_matrix((values, (row, col)), shape=(n_genes, n_genes))
+    # nonzero visits each entry once, and both index maps preserve order.
+    result.has_canonical_format = True
+    return result
 
 
 def pc_net(X: np.ndarray,
@@ -297,9 +419,17 @@ def pc_net(X: np.ndarray,
     ``j`` in the regression of gene ``i``. The diagonal is zero, and so are
     the rows and columns of constant genes.
     """
+    network, used = _pc_net(X, n_comp, scale_scores, symmetric, q, prior_network, gene_names, 1)
+    if not used.all():
+        full = np.zeros((len(used), len(used)))
+        full[np.ix_(used, used)] = network
+        return full
+    return network
+
+
+def _pc_net(X, n_comp, scale_scores, symmetric, q, prior_network, gene_names, n_jobs):
     if n_comp < 2:
         raise ValueError(f"n_comp must be >= 2. Got: {n_comp}")
-    n_genes = X.shape[0]
 
     # Constant genes (e.g. all zeros) are set aside
     X_std, used = _pc_net_standardize(X)
@@ -309,37 +439,15 @@ def pc_net(X: np.ndarray,
 
     Z, d = _pc_net_eigen_basis(X_std)
     del X_std
-    network = _pc_net_secular_weights(Z, d, n_comp).T @ Z
+    network = _pc_net_secular_weights(Z, d, n_comp, n_jobs).T @ Z
     del Z
     np.fill_diagonal(network, 0)
 
     if symmetric:
         network = (network + network.T) / 2
 
-    if scale_scores:
-        max_abs_value = np.nanmax(np.abs(network))
-        if np.isfinite(max_abs_value) and max_abs_value > 0:
-            network = network / max_abs_value
-
-    if 0 < q < 1:
-        abs_network = np.abs(network)
-        threshold = np.nanquantile(abs_network, q)
-        prior_weight = None
-        if prior_network is not None:
-            if gene_names is None:
-                raise ValueError("gene_names are required to use a prior network")
-            # Prior edges keep their weight, times the number of times listed
-            prior_weight = _pc_net_prior_matrix(prior_network, gene_names)[np.ix_(used, used)] * network
-        network[abs_network < threshold] = 0
-        if prior_weight is not None:
-            restore = prior_weight != 0
-            network[restore] = prior_weight[restore]
-
-    if n_used < n_genes:
-        full = np.zeros((n_genes, n_genes))
-        full[np.ix_(used, used)] = network
-        network = full
-    return network
+    _filter_network(network, scale_scores, q, prior_network, gene_names, used, min(n_jobs, n_used))
+    return network, used
 
 
 def pc_net_calc(data: pd.DataFrame,  # genes x cells
@@ -386,12 +494,23 @@ def pc_net_calc(data: pd.DataFrame,  # genes x cells
              "make_networks(random_state=...) instead.",
              DeprecationWarning,
              stacklevel=2)
+    Z, _ = _expressed_genes(data, selected_samples, q)
+    return pc_net(Z.to_numpy(), n_comp=n_comp, scale_scores=scale_scores, symmetric=symmetric,
+                  q=q, prior_network=prior_network, gene_names=Z.index)
+
+
+def _expressed_genes(data, selected_samples, q):
     assert 0 <= q <= 1
     Z = data.iloc[:, selected_samples]
     assert not any(Z.index.duplicated()), "some genes are duplicated"
-    Z = Z.loc[Z.sum(axis=1) > 0, :]
-    return pc_net(Z.to_numpy(), n_comp=n_comp, scale_scores=scale_scores, symmetric=symmetric,
-                  q=q, prior_network=prior_network, gene_names=Z.index)
+    expressed = np.flatnonzero(Z.sum(axis=1) > 0)
+    return Z.iloc[expressed], expressed
+
+
+def _sample_network(data, sample, n_jobs, n_comp, scale_scores, symmetric, q, prior_network):
+    Z, expressed = _expressed_genes(data, sample, q)
+    network, used = _pc_net(Z.to_numpy(), n_comp, scale_scores, symmetric, q, prior_network, Z.index, n_jobs)
+    return _sparse_network(network, expressed[used], len(data), min(n_jobs, len(network)))
 
 
 @timer
@@ -440,7 +559,11 @@ def make_networks(data: ExpressionData,
     backend: str, default = "serial"
         Parallel backend: "serial", "joblib-loky", "joblib-threading", or "ray"
     n_jobs: int, default = 1
-        Number of workers for parallel backends. -1 uses the backend default.
+        With "serial", build one network at a time using up to this many
+        threads for the secular solver, filtering and sparse assembly.
+        -1 uses all CPUs, -2 all but one, and so on. BLAS keeps its own
+        thread setting outside these parallel sections. Other backends
+        parallelize across networks only, with -1 using the backend default.
     n_cpus: int, optional
         Deprecated alias for n_jobs.
     replace: bool, default = True
@@ -473,8 +596,10 @@ def make_networks(data: ExpressionData,
     network_kws = dict(n_comp=n_comp, scale_scores=scale_scores, symmetric=symmetric, q=q,
                        prior_network=prior_network)
     if backend == "serial":
-        results = [pc_net_calc(data, selected_samples=sample, **network_kws) for sample in sel_samples]
-    elif backend == "joblib-loky":
+        if n_jobs < 0:
+            n_jobs = max(1, (os.cpu_count() or 1) + 1 + n_jobs)
+        return [_sample_network(data, sample, n_jobs or 1, **network_kws) for sample in sel_samples]
+    if backend == "joblib-loky":
         from joblib import Parallel, delayed
         results = Parallel(n_jobs=n_jobs, prefer="processes")(
             delayed(pc_net_calc)(data, selected_samples=sample, **network_kws)
@@ -482,7 +607,6 @@ def make_networks(data: ExpressionData,
         )
     elif backend == "joblib-threading":
         from joblib import Parallel, delayed
-        from threadpoolctl import threadpool_limits
         # Concurrent calls into a multithreaded BLAS (OpenBLAS in particular)
         # can crash or hang, so each thread gets a single-threaded BLAS
         with threadpool_limits(limits=1, user_api="blas"):
@@ -516,9 +640,7 @@ def make_networks(data: ExpressionData,
     networks = []
     for sample, pc_net_ in zip(sel_samples, results):
         expressed = np.flatnonzero(values[:, sample].sum(axis=1) > 0)
-        full = np.zeros((n_genes, n_genes))
-        full[np.ix_(expressed, expressed)] = pc_net_
-        networks.append(coo_matrix(full))
+        networks.append(_sparse_network(pc_net_, expressed, n_genes, 1))
     del results
     return networks
 
