@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `make_networks` builds sparse networks directly from the retained edges
+  and reuses intermediate arrays in the secular solver and edge filter.
+  With `backend="serial"`, `n_jobs` now controls threads within each network
+  (default 1, `-1` for all CPUs). Other backends still parallelize across
+  networks. The regression, sampling and quantile cutoff are unchanged.
+
 ## 0.5.1
 
 - **scTenifoldKnk leaves the knocked-out genes out of the expectation** of
